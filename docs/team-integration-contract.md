@@ -4,7 +4,7 @@
 | --- | --- |
 | 版本 | v1.0 |
 | 状态 | 自本模块交付起生效 |
-| 更新日期 | 2026-11-09 |
+| 更新日期 | 2026-11-26 |
 
 本文档约束情感识别模块与其他模块的协作方式。接口字段的正式定义见 [情感识别模块接口与协作规约](emotion-recognition-spec.md)。
 
@@ -58,9 +58,14 @@
 - `semantic_model`
 - `speech_model`
 - `speech_analysis`
+- `vision_analysis`
 - `recognized_text`
 
 这些字段可以增加内容，但不得影响稳定字段的解释。
+
+`vision_analysis` 仅表示可观察到的面部表情证据。视觉不可用、多人、低质量或与
+文本冲突时，下游应继续使用稳定字段中的文本/语音融合结果，不得把视觉分支单独
+显示成用户真实情绪结论。
 
 ## 3. 枚举与阈值
 
@@ -84,14 +89,23 @@
 
 `urgent` 与 `clarify` 同时出现时，风险优先，但语言仍需避免夸张和诊断化。
 
+可勾选的联调步骤、最小用例与「情绪 × 策略」对照见 [跨模块联调检查清单](integration-checklist.md)。
+
+### 4.1 决策模式阈值（2026-11-23）
+
+情感识别侧用置信度 + 分布间隔共同决定 `decision_mode`：高置信但 top1/top2 过近时，最多降为 `tentative`；间隔极小时强制 `clarify`。细则见 [接口规约 §3.4](emotion-recognition-spec.md)。
+
 ## 5. 空值与降级
 
 下游必须显式处理以下情况：
 
 - `speech_analysis=null`
+- `vision_analysis=null`
 - `semantic_model.available=false`
 - `speech_model.available=false`
+- `vision_analysis.available=false`
 - `quality.speech=null`
+- `quality.vision=null`
 - `status=partial`
 - `trend=insufficient_data`
 - `dialect.supported=false`

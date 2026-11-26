@@ -10,6 +10,8 @@ import {
   fuseModalities,
   fuseSemanticModel,
   fuseSpeechModel,
+  fuseVisionModel,
+  resolveDecisionMode,
 } from "../src/emotion-engine.js";
 
 test("recognizes explicit happiness", () => {
@@ -61,6 +63,47 @@ test("keeps ambiguous text low-confidence and neutral", () => {
 
   assert.equal(result.dominant_emotion.label, "neutral");
   assert.ok(result.dominant_emotion.confidence < 0.4);
+  assert.equal(resolveDecisionMode(result), "clarify");
+});
+
+test("marks close emotion distributions as clarify or tentative", () => {
+  assert.equal(
+    resolveDecisionMode({
+      status: "ok",
+      dominant_emotion: { label: "anxiety", confidence: 0.82 },
+      emotion_distribution: {
+        joy: 0.1,
+        calm: 0.08,
+        sadness: 0.28,
+        anxiety: 0.32,
+        anger_irritation: 0.12,
+        neutral: 0.1,
+      },
+    }),
+    "clarify",
+  );
+
+  assert.equal(
+    resolveDecisionMode({
+      status: "ok",
+      dominant_emotion: { label: "sadness", confidence: 0.76 },
+      emotion_distribution: {
+        joy: 0.05,
+        calm: 0.05,
+        sadness: 0.4,
+        anxiety: 0.28,
+        anger_irritation: 0.1,
+        neutral: 0.12,
+      },
+    }),
+    "tentative",
+  );
+});
+
+test("keeps clear rule hits confident", () => {
+  const result = analyzeText({ text: "今天答辩顺利，我特别开心！" });
+  assert.equal(result.dominant_emotion.label, "joy");
+  assert.equal(resolveDecisionMode(result), "confident");
 });
 
 test("handles negated positive language", () => {
@@ -298,6 +341,49 @@ test("prefers emotion2vec probabilities when available", () => {
 
   assert.ok(fused.evidence.speech.some((item) => item.includes("emotion2vec")));
   assert.ok(fused.emotion_distribution.sadness > 0.2);
+});
+
+test("uses facial expression as bounded auxiliary evidence", () => {
+  const textAnalysis = analyzeText({
+    text: "最近做什么都提不起劲，心里很难受。",
+  });
+  const fused = fuseVisionModel(textAnalysis, {
+    available: true,
+    model_id: "EmotiEffLib/enet_b0_8_best_vgaf",
+    quality: 0.84,
+    stability: 0.9,
+    top_score: 0.88,
+    top_label_cn: "高兴",
+    mapped_distribution: {
+      joy: 0.88,
+      calm: 0,
+      sadness: 0.02,
+      anxiety: 0.01,
+      anger_irritation: 0.01,
+      neutral: 0.08,
+    },
+  });
+
+  assert.equal(fused.dominant_emotion.label, "sadness");
+  assert.ok(fused.vision_analysis.applied_weight > 0);
+  assert.ok(fused.vision_analysis.applied_weight <= 0.24);
+  assert.equal(fused.quality.vision, 0.84);
+  assert.ok(fused.evidence.vision.some((item) => item.includes("冲突")));
+});
+
+test("records rejected visual evidence without changing emotion", () => {
+  const textAnalysis = analyzeText({
+    text: "明天要答辩了，我一直睡不着，担心会搞砸。",
+  });
+  const fused = fuseVisionModel(textAnalysis, {
+    available: false,
+    reason: "multiple_faces",
+    quality: 0,
+  });
+
+  assert.equal(fused.dominant_emotion.label, "anxiety");
+  assert.equal(fused.quality.vision, 0);
+  assert.ok(fused.evidence.vision[0].includes("多人"));
 });
 
 test("lets the fine-tuned model lead while preserving explicit calm", () => {

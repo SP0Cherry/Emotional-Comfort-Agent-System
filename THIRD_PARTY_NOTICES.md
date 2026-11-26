@@ -15,8 +15,12 @@
 | `Johnson8187/Chinese-Emotion-Small` | 文本回退 | MIT | 保留版权和许可证声明 |
 | `FunAudioLLM/SenseVoiceSmall` | 普通话转写和粗粒度情绪 | 模型卡标为 `model-license` | 比赛、公开发布或商业使用前单独核对 |
 | `emotion2vec/emotion2vec_plus_base` | 语音情绪概率 | 模型卡标为 `model-license` | 比赛、公开发布或商业使用前单独核对 |
+| [EmotiEffLib](https://github.com/sb-ai-lab/EmotiEffLib) `enet_b0_8_best_vgaf` | 面部表情视觉辅助 | Apache-2.0 | 保留版权和许可证声明；表情结果不得当作真实情绪诊断 |
+| [OpenCV Zoo YuNet 2023Mar](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) | 人脸检测和画面质量门控 | MIT（模型目录） | 保留模型目录中的版权和许可证声明 |
 
 模型权重不提交到 Git。由团队通过共享盘、Release 资产或内部制品库交接。
+视觉模型和 YuNet 检测器首次使用时下载到 `.model-cache/vision/`。浏览器只发送
+每轮最多三帧缩放后的画面到本机回环地址，原视频不发送、不持久化。
 
 ## 3. 数据
 

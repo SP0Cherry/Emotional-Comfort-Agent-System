@@ -12,6 +12,8 @@ import {
   fuseModalities,
   fuseSemanticModel,
   fuseSpeechModel,
+  fuseVisionModel,
+  resolveDecisionMode,
 } from "./emotion-engine.js";
 import { createLocalModelClient } from "./model-client.js";
 import { SessionStore } from "./session-store.js";
@@ -20,6 +22,8 @@ const SOURCE_DIR = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = resolve(SOURCE_DIR, "..", "public");
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_SPEECH_AUDIO_BYTES = 4.5 * 1024 * 1024;
+const MAX_VISION_FRAMES = 3;
+const MAX_VISION_FRAME_BYTES = 900 * 1024;
 const SESSION_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const LANGUAGE_VARIANT_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 
@@ -108,6 +112,9 @@ function validateTurnInput(body, session) {
   const hasSpeechAudio =
     typeof body.speech_audio_base64 === "string" &&
     body.speech_audio_base64.length > 0;
+  const hasVisionFrames =
+    Array.isArray(body.vision_frames_base64) &&
+    body.vision_frames_base64.length > 0;
 
   if (body.text !== undefined && typeof body.text !== "string") {
     const error = new Error("text 必须是字符串");
@@ -118,7 +125,11 @@ function validateTurnInput(body, session) {
 
   const text = body.text ?? "";
   if (text.trim().length === 0 && !hasSpeechFeatures && !hasSpeechAudio) {
-    const error = new Error("text 不能为空");
+    const error = new Error(
+      hasVisionFrames
+        ? "视觉只作辅助证据，不能单独用于情绪分析"
+        : "text 不能为空",
+    );
     error.statusCode = 422;
     error.code = "empty_text";
     throw error;
@@ -199,6 +210,39 @@ function validateTurnInput(body, session) {
     error.code = "invalid_speech_audio";
     throw error;
   }
+
+  if (
+    body.vision_frames_base64 !== undefined &&
+    body.vision_frames_base64 !== null
+  ) {
+    if (!Array.isArray(body.vision_frames_base64)) {
+      const error = new Error("vision_frames_base64 必须是数组");
+      error.statusCode = 422;
+      error.code = "invalid_vision_frames";
+      throw error;
+    }
+    if (
+      body.vision_frames_base64.length < 1 ||
+      body.vision_frames_base64.length > MAX_VISION_FRAMES
+    ) {
+      const error = new Error(
+        `vision_frames_base64 必须包含 1 到 ${MAX_VISION_FRAMES} 帧`,
+      );
+      error.statusCode = 422;
+      error.code = "invalid_vision_frames";
+      throw error;
+    }
+    if (
+      body.vision_frames_base64.some(
+        (frame) => typeof frame !== "string" || frame.length === 0,
+      )
+    ) {
+      const error = new Error("vision_frames_base64 中的每一帧必须是非空字符串");
+      error.statusCode = 422;
+      error.code = "invalid_vision_frames";
+      throw error;
+    }
+  }
 }
 
 function normalizeSessionId(value) {
@@ -239,6 +283,39 @@ function decodeSpeechAudio(value) {
     throw error;
   }
   return audio;
+}
+
+function decodeVisionFrames(value) {
+  if (!Array.isArray(value) || value.length === 0) return [];
+  return value.map((encoded) => {
+    const payload = encoded.startsWith("data:")
+      ? encoded.slice(encoded.indexOf(",") + 1)
+      : encoded;
+    const frame = Buffer.from(payload, "base64");
+    if (frame.length === 0 || frame.length > MAX_VISION_FRAME_BYTES) {
+      const error = new Error("单帧图像大小必须在 1 B 到 900 KiB 之间");
+      error.statusCode = 422;
+      error.code = "vision_frame_too_large";
+      throw error;
+    }
+    const isJpeg =
+      frame.length >= 3 &&
+      frame[0] === 0xff &&
+      frame[1] === 0xd8 &&
+      frame[2] === 0xff;
+    const isPng =
+      frame.length >= 8 &&
+      frame.subarray(0, 8).equals(
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      );
+    if (!isJpeg && !isPng) {
+      const error = new Error("vision_frames_base64 仅支持 JPEG 或 PNG");
+      error.statusCode = 422;
+      error.code = "invalid_vision_frames";
+      throw error;
+    }
+    return frame;
+  });
 }
 
 function normalizeDialect(value) {
@@ -313,7 +390,7 @@ export function createEmotionServer({
         sendJson(response, 200, {
           status: "ok",
           module: "emotion-recognition-mandarin",
-          version: "0.6.0",
+          version: "0.7.0",
           active_sessions: sessionStore.size(),
         });
         return;
@@ -329,6 +406,7 @@ export function createEmotionServer({
               status: "unavailable",
               text_model: { ready: false },
               speech_model: { ready: false },
+              vision_model: { enabled: false, ready: false },
             };
         sendJson(response, 200, {
           language: "zh-CN",
@@ -337,6 +415,12 @@ export function createEmotionServer({
           fallbacks: {
             text_rules: true,
             browser_acoustic_features: true,
+          },
+          vision_extension: {
+            enabled: modelHealth.vision_model?.enabled ?? false,
+            mode: "auxiliary",
+            max_frames_per_turn: MAX_VISION_FRAMES,
+            raw_media_persisted: false,
           },
           dialect_extension: {
             accepts_request: true,
@@ -366,15 +450,23 @@ export function createEmotionServer({
         const timestamp = now().toISOString();
         const requestedDialect = normalizeDialect(body.dialect);
         const speechAudio = decodeSpeechAudio(body.speech_audio_base64);
+        const visionFrames = decodeVisionFrames(body.vision_frames_base64);
         const initialText = (body.text ?? "").trim();
 
-        let speechModel = null;
-        if (speechAudio && modelClient) {
-          speechModel = await safeModelCall(
-            () => modelClient.analyzeSpeech(speechAudio),
-            "speech_model_unavailable",
-          );
-        }
+        const [speechModel, visionModel] = await Promise.all([
+          speechAudio && modelClient
+            ? safeModelCall(
+                () => modelClient.analyzeSpeech(speechAudio),
+                "speech_model_unavailable",
+              )
+            : Promise.resolve(null),
+          visionFrames.length > 0 && modelClient?.analyzeVision
+            ? safeModelCall(
+                () => modelClient.analyzeVision(visionFrames),
+                "vision_model_unavailable",
+              )
+            : Promise.resolve(null),
+        ]);
         const effectiveText =
           initialText ||
           (speechModel?.available ? String(speechModel.text ?? "").trim() : "");
@@ -408,7 +500,8 @@ export function createEmotionServer({
             ? applyFinetunedSemanticModel(textAnalysis, semanticModel)
             : fuseSemanticModel(textAnalysis, semanticModel);
         const acousticFused = fuseModalities(semanticFused, speechAnalysis);
-        const analysis = fuseSpeechModel(acousticFused, speechModel);
+        const speechFused = fuseSpeechModel(acousticFused, speechModel);
+        const analysis = fuseVisionModel(speechFused, visionModel);
 
         analysis.dialect = {
           code: requestedDialect.used,
@@ -448,12 +541,7 @@ export function createEmotionServer({
           turn_id: turnId,
           timestamp,
           status,
-          decision_mode:
-            analysis.dominant_emotion.confidence >= 0.65
-              ? "confident"
-              : analysis.dominant_emotion.confidence >= 0.4
-                ? "tentative"
-                : "clarify",
+          decision_mode: resolveDecisionMode(analysis),
           dominant_emotion: analysis.dominant_emotion,
           emotion_distribution: analysis.emotion_distribution,
           dimensions: analysis.dimensions,
@@ -464,6 +552,7 @@ export function createEmotionServer({
           evidence: analysis.evidence,
           speech_analysis: analysis.speech_analysis ?? null,
           speech_model: analysis.speech_model ?? null,
+          vision_analysis: analysis.vision_analysis ?? null,
           semantic_model: analysis.semantic_model ?? null,
           recognized_text: effectiveText || null,
           dialect: analysis.dialect,

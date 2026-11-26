@@ -8,14 +8,14 @@ const projectDirectory = resolve(
 const modelUrl = process.env.MODEL_SERVICE_URL ?? "http://127.0.0.1:5055";
 const children = [];
 
-async function isModelServiceRunning() {
+async function getModelServiceHealth() {
   try {
     const response = await fetch(`${modelUrl}/health`, {
       signal: AbortSignal.timeout(500),
     });
-    return response.ok;
+    return response.ok ? await response.json() : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -39,8 +39,13 @@ function shutdown(code = 0) {
 process.on("SIGINT", () => shutdown(0));
 process.on("SIGTERM", () => shutdown(0));
 
-if (!(await isModelServiceRunning())) {
+const modelHealth = await getModelServiceHealth();
+if (!modelHealth) {
   start("zsh", ["scripts/run-model-service.sh"]);
+} else if (!modelHealth.vision_model) {
+  console.warn(
+    "检测到旧版模型服务仍在运行。请先停止原模型服务，再重新执行 npm run demo，才能启用表情辅助。",
+  );
 }
 
 start("npm", ["start"], { MODEL_SERVICE_URL: modelUrl });

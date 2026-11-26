@@ -1061,6 +1061,161 @@ export function fuseSpeechModel(analysis, speechModel) {
   };
 }
 
+const VISION_REASON_CN = {
+  vision_disabled: "视觉辅助已关闭",
+  vision_model_unavailable: "视觉模型不可用",
+  no_face: "画面中未检测到人脸",
+  no_usable_face: "画面中没有可用的人脸",
+  multiple_faces: "画面中有多人，未使用表情结论",
+  face_too_small: "人脸过小",
+  poor_illumination: "画面光线不足或过曝",
+  image_blurry: "画面较模糊",
+  face_angle_too_large: "人脸角度过大",
+  low_face_quality: "人脸画面质量不足",
+};
+
+export function fuseVisionModel(analysis, visionModel) {
+  if (!visionModel) {
+    return {
+      ...analysis,
+      vision_analysis: null,
+    };
+  }
+
+  if (!visionModel.available) {
+    return {
+      ...analysis,
+      quality: {
+        ...analysis.quality,
+        vision: Number.isFinite(visionModel.quality)
+          ? round(clamp(visionModel.quality))
+          : 0,
+      },
+      evidence: {
+        ...analysis.evidence,
+        vision: [
+          `视觉辅助未采用：${
+            VISION_REASON_CN[visionModel.reason] ??
+            visionModel.detail ??
+            visionModel.reason ??
+            "未知原因"
+          }`,
+        ],
+      },
+      vision_analysis: visionModel,
+    };
+  }
+
+  const visualDistribution = normalizeEmotionDistribution(
+    visionModel.mapped_distribution,
+  );
+  const quality = clamp(Number(visionModel.quality) || 0);
+  const stability = clamp(Number(visionModel.stability) || 0);
+  const visualConfidence = clamp(
+    Number(visionModel.top_score) ||
+      Math.max(...Object.values(visualDistribution)),
+  );
+  const textConfidence = clamp(analysis.dominant_emotion.confidence);
+  const baseWeight =
+    textConfidence < 0.42 ? 0.22 : textConfidence < 0.68 ? 0.15 : 0.09;
+  const appliedWeight = clamp(
+    baseWeight * quality * (0.75 + stability * 0.25),
+    0,
+    0.24,
+  );
+
+  if (appliedWeight < 0.015 || visualConfidence < 0.3) {
+    return {
+      ...analysis,
+      quality: {
+        ...analysis.quality,
+        vision: round(quality),
+      },
+      evidence: {
+        ...analysis.evidence,
+        vision: ["视觉线索过弱，未参与本轮融合"],
+      },
+      vision_analysis: {
+        ...visionModel,
+        applied_weight: 0,
+      },
+    };
+  }
+
+  const blendedRaw = Object.fromEntries(
+    EMOTION_LABELS.map((label) => [
+      label,
+      analysis.emotion_distribution[label] * (1 - appliedWeight) +
+        visualDistribution[label] * appliedWeight,
+    ]),
+  );
+  const distribution = Object.fromEntries(
+    Object.entries(normalizeDistribution(blendedRaw)).map(([label, value]) => [
+      label,
+      round(value),
+    ]),
+  );
+  const dominant = EMOTION_LABELS.reduce((best, label) =>
+    distribution[label] > distribution[best] ? label : best,
+  );
+  const visualDominant = EMOTION_LABELS.reduce((best, label) =>
+    visualDistribution[label] > visualDistribution[best] ? label : best,
+  );
+  const conflict =
+    visualDominant !== analysis.dominant_emotion.label &&
+    visualConfidence >= 0.55;
+  const confidence = clamp(
+    analysis.dominant_emotion.confidence * 0.96 +
+      distribution[dominant] * 0.025 -
+      (conflict ? 0.03 : 0),
+    0.05,
+    0.95,
+  );
+  const overallQuality = clamp(
+    (analysis.quality.overall ?? analysis.quality.text ?? 0) * 0.92 +
+      quality * 0.08,
+  );
+  const visualLabel =
+    MODEL_LABELS_CN[visualDominant] ?? visualDominant;
+  const evidence = [
+    `面部表情证据：${visionModel.top_label_cn ?? visualLabel} · ${Math.round(
+      visualConfidence * 100,
+    )}%`,
+    `视觉辅助仅占 ${Math.round(appliedWeight * 100)}%，画面质量 ${Math.round(
+      quality * 100,
+    )}%`,
+  ];
+  if (conflict) {
+    evidence.push("视觉与文本结论存在冲突，已降低本轮置信度");
+  }
+
+  return {
+    ...analysis,
+    dominant_emotion: {
+      label: dominant,
+      confidence: round(confidence),
+    },
+    emotion_distribution: distribution,
+    dimensions: dimensionsFromDistribution(
+      distribution,
+      analysis.dimensions.intensity,
+    ),
+    quality: {
+      ...analysis.quality,
+      overall: round(overallQuality),
+      vision: round(quality),
+    },
+    evidence: {
+      ...analysis.evidence,
+      vision: [...(analysis.evidence.vision ?? []), ...evidence],
+    },
+    vision_analysis: {
+      ...visionModel,
+      applied_weight: round(appliedWeight),
+    },
+  };
+}
+
 export function calculateTemporal(states) {
   if (!Array.isArray(states) || states.length === 0) {
     return {
@@ -1142,4 +1297,41 @@ export function calculateTemporal(states) {
 
 export function emptyTemporal() {
   return calculateTemporal([]);
+}
+
+/**
+ * Map confidence + distribution margin to downstream decision_mode.
+ * Ambiguous top-2 margins prefer clarify/tentative so strategies avoid
+ * strong emotion claims (SIGDIAL / IntentionESC-style caution).
+ */
+export function resolveDecisionMode(analysis) {
+  const confidence = Number(analysis?.dominant_emotion?.confidence);
+  const safeConfidence = Number.isFinite(confidence) ? confidence : 0;
+  const distribution = analysis?.emotion_distribution ?? {};
+  const ranked = EMOTION_LABELS.map((label) => Number(distribution[label]) || 0).sort(
+    (left, right) => right - left,
+  );
+  const margin = (ranked[0] ?? 0) - (ranked[1] ?? 0);
+  const status = analysis?.status;
+
+  if (
+    status === "insufficient_data" ||
+    status === "error" ||
+    !analysis?.dominant_emotion
+  ) {
+    return "clarify";
+  }
+
+  let mode;
+  if (safeConfidence >= 0.7) mode = "confident";
+  else if (safeConfidence >= 0.48) mode = "tentative";
+  else mode = "clarify";
+
+  if (margin < 0.08) {
+    mode = "clarify";
+  } else if (margin < 0.15 && mode === "confident") {
+    mode = "tentative";
+  }
+
+  return mode;
 }

@@ -446,6 +446,44 @@ h3 {
   color: var(--faint);
 }
 
+.camera-assist {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--accent-soft) 58%, transparent);
+}
+
+.camera-assist-copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.camera-assist-copy strong {
+  font-size: 12px;
+}
+
+.camera-assist-copy span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.camera-preview {
+  width: 92px;
+  aspect-ratio: 4 / 3;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--track);
+  object-fit: cover;
+  transform: scaleX(-1);
+}
+
 .composer-footer {
   display: flex;
   align-items: center;
@@ -1000,6 +1038,10 @@ h3 {
 
   .keyboard-hint {
     display: none;
+  }
+
+  .camera-assist-copy span {
+    max-width: 210px;
   }
 
   .state-hero {

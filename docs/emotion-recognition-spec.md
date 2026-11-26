@@ -4,9 +4,9 @@
 | --- | --- |
 | 文档版本 | v1.0 |
 | 状态 | 当前实现契约 |
-| 适用范围 | 普通话文本、语音声学摘要、语音模型接入 |
+| 适用范围 | 普通话文本、语音声学摘要、语音模型和可选表情辅助 |
 | 默认服务地址 | `http://127.0.0.1:4173` |
-| 更新时间 | 2026-11-09 |
+| 更新时间 | 2026-11-26 |
 
 > 本文档描述仓库中已经实现并经过测试的接口。文本、语音、视觉、方言和个人基线的长期设想见 [长期需求与规划](emotion-recognition-future-spec.md)，不得把其中未实现的能力当成当前能力。
 
@@ -23,7 +23,8 @@
 5. 独立的 `none/watch/urgent` 风险提示；
 6. 低置信度时的 `confident/tentative/clarify` 决策建议；
 7. 普通话语音转写、SenseVoice 粗粒度情绪和 emotion2vec 概率接入；
-8. 方言代码进入接口时的显式普通话 fallback。
+8. 可选的 YuNet 人脸质量门控和 EmotiEffLib 表情证据；
+9. 方言代码进入接口时的显式普通话 fallback。
 
 当前实现不负责：
 
@@ -32,7 +33,8 @@
 3. 陪伴回复生成；
 4. 方言 ASR、方言情绪模型或方言 TTS；
 5. 自动危机救援；
-6. 说话人隔离精度声明。
+6. 说话人隔离精度声明；
+7. 从面部表情推断真实内在情绪或人格。
 
 ## 2. 兼容性规则
 
@@ -77,13 +79,15 @@
 
 ### 3.4 决策模式
 
-| 值 | 当前阈值 | 下游行为 |
-| --- | ---: | --- |
-| `confident` | `dominant_emotion.confidence >= 0.65` | 可以提供细分类提示 |
-| `tentative` | `0.40 <= confidence < 0.65` | 使用“听起来”“可能是”等表达并建议确认 |
-| `clarify` | `confidence < 0.40` | 不强行判类，优先开放式追问 |
+由 `resolveDecisionMode` 根据置信度与分布间隔共同决定：
 
-`confidence` 是当前轮的决策分数，不应被解释为医学概率。阈值是应用策略，不是经真实陪伴场景校准后的科学结论。
+| 值 | 当前规则 | 下游行为 |
+| --- | --- | --- |
+| `confident` | `confidence >= 0.70`，且 top1−top2 `>= 0.15` | 可以提供细分类提示 |
+| `tentative` | `0.48 <= confidence < 0.70`，或高置信但间隔 `0.08–0.15` | 使用“听起来”“可能是”等表达并建议确认 |
+| `clarify` | `confidence < 0.48`，或 top1−top2 `< 0.08`，或输入信息不足 | 不强行判类，优先开放式追问 |
+
+`confidence` 是当前轮的决策分数，不应被解释为医学概率。阈值是应用策略，不是经真实陪伴场景校准后的科学结论。相对旧版（0.65 / 0.40）更偏向在模糊样本上请求澄清。
 
 `companion_needs` 当前可能包含 `listen`、`company`、`practical_help`、`clarify`、`comfort` 和 `celebrate`。每项都带独立置信度，最多返回两项。
 
@@ -125,7 +129,8 @@ Content-Type: application/json
     "pitch_variation_hz": 54,
     "pause_count": 2,
     "clipping_ratio": 0
-  }
+  },
+  "vision_frames_base64": ["<base64-jpeg-1>", "<base64-jpeg-2>", "<base64-jpeg-3>"]
 }
 ```
 
@@ -140,6 +145,7 @@ Content-Type: application/json
 | `dialect` | 否 | string | 字母开头，最多 32 字符，可含数字、下划线、连字符 |
 | `speech_features` | 否 | object/null | 浏览器提取的声学摘要 |
 | `speech_audio_base64` | 否 | string | 仅支持 WAV base64，解码后不超过 4.5 MiB |
+| `vision_frames_base64` | 否 | string[] | 1～3 帧 JPEG/PNG base64；单帧不超过 900 KiB；只作辅助证据 |
 
 整个 JSON 请求体不超过 8 MiB，必须使用 `application/json`。
 
@@ -158,7 +164,23 @@ Content-Type: application/json
 
 声学摘要只作为质量和唤醒度证据，不单独决定正负情绪。语音少于 200 ms 时，该分支返回不可用，不应把短音频当成可靠结论。
 
-### 5.4 方言 fallback
+### 5.4 视觉辅助
+
+浏览器只在用户主动开启摄像头后采集视觉帧。当前演示每轮最多发送三帧缩放到
+最大边 480 px 的 JPEG，Node 服务只转发到本机回环地址上的模型服务。
+
+视觉分支必须满足：
+
+1. 至少一帧检测到单人正脸；
+2. 人脸宽度不少于 80 px，且画面亮度、清晰度和角度达到质量门限；
+3. 多人、无脸、模糊、过暗或角度过大时返回不可用，不生成猜测结果；
+4. 视觉不能单独调用 `/api/v1/emotion/turns`，请求仍需要文本或语音输入；
+5. 融合权重由文本置信度、画面质量、表情稳定度共同决定，最高约 24%；
+6. 视觉与文本冲突时降低整体置信度，不能直接覆盖明确文本结论。
+
+原始帧不持久化，不在响应中回传，也不做人脸身份识别。
+
+### 5.5 方言 fallback
 
 `mandarin` 和 `zh-CN` 是原生支持值。其他安全格式的语言代码可以进入接口，但必须返回：
 
@@ -255,7 +277,10 @@ Content-Type: application/json
 }
 ```
 
-实际响应还可能包含 `semantic_model`、`speech_model` 和 `speech_analysis`。这些字段用于调试和模型追踪，下游不得依赖其内部文本格式。
+实际响应还可能包含 `semantic_model`、`speech_model`、`speech_analysis`、
+`vision_analysis`。这些字段用于调试和模型追踪，下游不得依赖其内部文本格式。
+发送视觉帧且模型可用时，`quality.vision` 为 `[0, 1]` 的画面质量，
+`evidence.vision` 记录采用或拒绝原因。
 
 ### 6.1 状态枚举
 
@@ -343,10 +368,12 @@ DELETE /api/v1/emotion/sessions/{session_id}
 | `409` | `invalid_turn_id` | 轮次编号不是递增整数 |
 | `413` | `payload_too_large`、`speech_audio_too_large` | 请求或音频过大 |
 | `415` | `unsupported_media_type` | 单轮接口未使用 JSON |
-| `422` | `empty_text`、`text_too_long`、`invalid_dialect` | 字段不符合约束 |
+| `422` | `empty_text`、`text_too_long`、`invalid_dialect`、`invalid_vision_frames`、`vision_frame_too_large` | 字段不符合约束 |
 | `500` | `internal_error` | 未分类服务错误 |
 
-模型超时或不可用通常不返回 HTTP 500，而是回退到规则或文本路径，并通过 `semantic_model.available=false`、`speech_model.available=false` 或 `partial` 状态暴露降级。
+模型超时或不可用通常不返回 HTTP 500，而是回退到规则或文本路径，并通过
+`semantic_model.available=false`、`speech_model.available=false`、
+`vision_analysis.available=false` 或 `partial` 状态暴露降级。视觉不可用不得阻断文本和语音结果。
 
 ## 9. 跨模块消费规则
 

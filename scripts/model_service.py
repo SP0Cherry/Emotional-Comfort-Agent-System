@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Local-only model service for Mandarin text and speech emotion inference."""
+"""Local-only model service for Mandarin text, speech, and face inference."""
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import tempfile
 import threading
 import time
+import urllib.request
 import wave
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,11 +36,32 @@ EMOTION2VEC_MODEL_ID = os.environ.get(
     "EMOTION2VEC_MODEL_ID",
     "emotion2vec/emotion2vec_plus_base",
 )
+VISION_ENABLED = os.environ.get("VISION_ENABLED", "1") != "0"
+VISION_MODEL_NAME = os.environ.get(
+    "VISION_MODEL_NAME",
+    "enet_b0_8_best_vgaf",
+)
+VISION_MODEL_ID = f"EmotiEffLib/{VISION_MODEL_NAME}"
+FACE_DETECTOR_ID = "opencv_zoo/YuNet-2023Mar"
 MAX_TEXT_BYTES = 64 * 1024
 MAX_AUDIO_BYTES = 6 * 1024 * 1024
 MAX_AUDIO_SECONDS = 35
+MAX_VISION_REQUEST_BYTES = 5 * 1024 * 1024
+MAX_VISION_FRAMES = 3
+MAX_VISION_FRAME_BYTES = 1_200_000
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 TEMP_AUDIO_DIR = PROJECT_DIR / "outputs" / "tmp"
+VISION_MODEL_DIR = PROJECT_DIR / ".model-cache" / "vision"
+VISION_MODEL_PATH = VISION_MODEL_DIR / f"{VISION_MODEL_NAME}.onnx"
+FACE_DETECTOR_PATH = VISION_MODEL_DIR / "face_detection_yunet_2023mar.onnx"
+VISION_MODEL_URL = (
+    "https://raw.githubusercontent.com/sb-ai-lab/EmotiEffLib/main/"
+    f"models/affectnet_emotions/onnx/{VISION_MODEL_NAME}.onnx"
+)
+FACE_DETECTOR_URL = (
+    "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/"
+    "models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+)
 FINETUNED_MODEL_DIR = Path(
     os.environ.get(
         "FINETUNED_MODEL_DIR",
@@ -51,11 +74,13 @@ _llm_bundle = None
 _finetuned_bundle = None
 _speech_bundle = None
 _emotion2vec_bundle = None
+_vision_bundle = None
 _text_lock = threading.Lock()
 _llm_lock = threading.Lock()
 _finetuned_lock = threading.Lock()
 _speech_lock = threading.Lock()
 _emotion2vec_lock = threading.Lock()
+_vision_lock = threading.Lock()
 
 
 def _load_text_model():
@@ -280,6 +305,71 @@ def _load_emotion2vec_model():
             "loaded_seconds": round(time.perf_counter() - started_at, 2),
         }
         return _emotion2vec_bundle
+
+
+def _ensure_vision_asset(path: Path, url: str, minimum_bytes: int) -> None:
+    if path.is_file() and path.stat().st_size >= minimum_bytes:
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".download")
+    temporary_path.unlink(missing_ok=True)
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response:
+            with temporary_path.open("wb") as destination:
+                while chunk := response.read(1024 * 1024):
+                    destination.write(chunk)
+        if temporary_path.stat().st_size < minimum_bytes:
+            raise OSError(f"下载文件不完整：{path.name}")
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _load_vision_model():
+    global _vision_bundle
+    if _vision_bundle is not None:
+        return _vision_bundle
+    if not VISION_ENABLED:
+        raise RuntimeError("视觉辅助已关闭")
+
+    with _vision_lock:
+        if _vision_bundle is not None:
+            return _vision_bundle
+
+        import cv2
+        from emotiefflib import facial_analysis
+
+        started_at = time.perf_counter()
+        _ensure_vision_asset(FACE_DETECTOR_PATH, FACE_DETECTOR_URL, 200_000)
+        _ensure_vision_asset(VISION_MODEL_PATH, VISION_MODEL_URL, 10_000_000)
+
+        detector = cv2.FaceDetectorYN.create(
+            str(FACE_DETECTOR_PATH),
+            "",
+            (320, 320),
+            score_threshold=0.72,
+            nms_threshold=0.3,
+            top_k=5000,
+        )
+        original_model_path = facial_analysis.get_model_path_onnx
+        facial_analysis.get_model_path_onnx = lambda _model_name: str(
+            VISION_MODEL_PATH
+        )
+        try:
+            recognizer = facial_analysis.EmotiEffLibRecognizerOnnx(
+                VISION_MODEL_NAME
+            )
+        finally:
+            facial_analysis.get_model_path_onnx = original_model_path
+
+        _vision_bundle = {
+            "cv2": cv2,
+            "detector": detector,
+            "recognizer": recognizer,
+            "loaded_seconds": round(time.perf_counter() - started_at, 2),
+        }
+        return _vision_bundle
 
 
 def _normalize_scores(scores: dict[str, float]) -> dict[str, float]:
@@ -730,6 +820,301 @@ def analyze_speech(audio_bytes: bytes) -> dict:
             temp_path.unlink(missing_ok=True)
 
 
+VISION_LABEL_NAMES_CN = {
+    "happiness": "高兴",
+    "sadness": "悲伤",
+    "fear": "害怕",
+    "anger": "生气",
+    "neutral": "中性",
+    "surprise": "惊讶",
+    "disgust": "厌恶",
+    "contempt": "轻蔑",
+}
+
+
+def _clamp(value: float, minimum: float = 0.0, maximum: float = 1.0) -> float:
+    return max(minimum, min(maximum, value))
+
+
+def _normalized(scores: dict[str, float]) -> dict[str, float]:
+    clipped = {name: max(0.0, float(value)) for name, value in scores.items()}
+    total = sum(clipped.values())
+    if total <= 0:
+        return {name: 0.0 for name in clipped}
+    return {name: value / total for name, value in clipped.items()}
+
+
+def _map_visual_distribution(raw_scores: dict[str, float]) -> dict[str, float]:
+    scores = _normalized(raw_scores)
+    mapped = {
+        "joy": scores.get("happiness", 0.0)
+        + scores.get("surprise", 0.0) * 0.2,
+        "calm": 0.0,
+        "sadness": scores.get("sadness", 0.0),
+        "anxiety": scores.get("fear", 0.0)
+        + scores.get("surprise", 0.0) * 0.15,
+        "anger_irritation": scores.get("anger", 0.0)
+        + scores.get("disgust", 0.0) * 0.55
+        + scores.get("contempt", 0.0) * 0.25,
+        "neutral": scores.get("neutral", 0.0)
+        + scores.get("disgust", 0.0) * 0.25
+        + scores.get("contempt", 0.0) * 0.45
+        + scores.get("surprise", 0.0) * 0.45,
+    }
+    return _normalized(mapped)
+
+
+def _decode_vision_frame(encoded: str, cv2, numpy):
+    if not isinstance(encoded, str) or not encoded.strip():
+        raise ValueError("vision_frames 中存在空帧")
+    payload = encoded.split(",", 1)[1] if encoded.startswith("data:") else encoded
+    try:
+        frame_bytes = base64.b64decode(payload, validate=True)
+    except Exception as error:
+        raise ValueError("vision_frames 包含无效 base64") from error
+    if len(frame_bytes) > MAX_VISION_FRAME_BYTES:
+        raise ValueError("单帧图像超过 1.2 MiB")
+    if not frame_bytes.startswith(b"\xff\xd8\xff") and not frame_bytes.startswith(
+        b"\x89PNG\r\n\x1a\n"
+    ):
+        raise ValueError("视觉帧仅支持 JPEG 或 PNG")
+
+    frame = cv2.imdecode(
+        numpy.frombuffer(frame_bytes, dtype=numpy.uint8),
+        cv2.IMREAD_COLOR,
+    )
+    if frame is None:
+        raise ValueError("视觉帧无法解码")
+    height, width = frame.shape[:2]
+    if width < 120 or height < 90:
+        raise ValueError("视觉帧分辨率过低")
+    if max(width, height) > 1280:
+        scale = 1280 / max(width, height)
+        frame = cv2.resize(
+            frame,
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return frame
+
+
+def _face_frame_quality(frame, face):
+    cv2 = _vision_bundle["cv2"]
+    height, width = frame.shape[:2]
+    x, y, face_width, face_height = [
+        int(round(value)) for value in face[:4]
+    ]
+    detection_score = _clamp(float(face[-1]))
+    face_width = max(1, min(face_width, width - x))
+    face_height = max(1, min(face_height, height - y))
+
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    brightness = float(gray.mean())
+    sharpness_raw = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    sharpness = _clamp((sharpness_raw - 12.0) / 110.0)
+    coverage = _clamp((face_width / width - 0.08) / 0.3)
+    illumination = _clamp(1.0 - abs(brightness - 128.0) / 128.0)
+
+    left_eye = face[4:6]
+    right_eye = face[6:8]
+    nose = face[8:10]
+    eye_dx = max(1.0, float(right_eye[0] - left_eye[0]))
+    eye_tilt = abs(float(right_eye[1] - left_eye[1]) / eye_dx)
+    nose_offset = abs(
+        float(nose[0]) - (float(left_eye[0]) + float(right_eye[0])) / 2
+    ) / max(1.0, face_width)
+    pose_score = _clamp(1.0 - eye_tilt / 0.45) * _clamp(
+        1.0 - nose_offset / 0.3
+    )
+
+    quality = _clamp(
+        detection_score * 0.36
+        + coverage * 0.22
+        + sharpness * 0.2
+        + illumination * 0.12
+        + pose_score * 0.1
+    )
+    details = {
+        "detection_score": round(detection_score, 4),
+        "face_width_px": face_width,
+        "face_coverage": round(face_width / width, 4),
+        "sharpness": round(sharpness_raw, 2),
+        "brightness": round(brightness, 2),
+        "pose_score": round(pose_score, 4),
+    }
+
+    reason = None
+    if face_width < 80:
+        reason = "face_too_small"
+    elif brightness < 28 or brightness > 230:
+        reason = "poor_illumination"
+    elif sharpness_raw < 18:
+        reason = "image_blurry"
+    elif pose_score < 0.45:
+        reason = "face_angle_too_large"
+    elif quality < 0.4:
+        reason = "low_face_quality"
+    return quality, details, reason
+
+
+def _face_crop(frame, face):
+    height, width = frame.shape[:2]
+    x, y, face_width, face_height = [float(value) for value in face[:4]]
+    center_x = x + face_width / 2
+    center_y = y + face_height / 2
+    side = max(face_width, face_height) * 1.3
+    left = max(0, int(round(center_x - side / 2)))
+    top = max(0, int(round(center_y - side / 2)))
+    right = min(width, int(round(center_x + side / 2)))
+    bottom = min(height, int(round(center_y + side / 2)))
+    return frame[top:bottom, left:right]
+
+
+def analyze_vision(encoded_frames: list[str]) -> dict:
+    if not VISION_ENABLED:
+        return {
+            "available": False,
+            "reason": "vision_disabled",
+            "frames_received": len(encoded_frames),
+            "frames_used": 0,
+            "quality": 0.0,
+        }
+    if not encoded_frames or len(encoded_frames) > MAX_VISION_FRAMES:
+        raise ValueError(f"vision_frames 必须包含 1 到 {MAX_VISION_FRAMES} 帧")
+
+    started_at = time.perf_counter()
+    bundle = _load_vision_model()
+    cv2 = bundle["cv2"]
+    import numpy
+
+    frame_results = []
+    rejected_reasons = []
+    for encoded in encoded_frames:
+        frame_bgr = _decode_vision_frame(encoded, cv2, numpy)
+        height, width = frame_bgr.shape[:2]
+        bundle["detector"].setInputSize((width, height))
+        _retval, faces = bundle["detector"].detect(frame_bgr)
+        if faces is None or len(faces) == 0:
+            rejected_reasons.append("no_face")
+            continue
+        if len(faces) > 1:
+            rejected_reasons.append("multiple_faces")
+            continue
+
+        face = faces[0]
+        quality, quality_details, rejection = _face_frame_quality(frame_bgr, face)
+        if rejection:
+            rejected_reasons.append(rejection)
+            continue
+
+        face_rgb = cv2.cvtColor(_face_crop(frame_bgr, face), cv2.COLOR_BGR2RGB)
+        with _vision_lock:
+            emotions, probabilities = bundle["recognizer"].predict_emotions(
+                face_rgb,
+                logits=False,
+            )
+        raw_scores = {
+            label.lower(): float(probability)
+            for label, probability in zip(
+                bundle["recognizer"].idx_to_emotion_class.values(),
+                probabilities[0],
+            )
+        }
+        mapped_distribution = _map_visual_distribution(raw_scores)
+        frame_results.append(
+            {
+                "quality": quality,
+                "quality_details": quality_details,
+                "raw_scores": raw_scores,
+                "mapped_distribution": mapped_distribution,
+                "predicted_raw": str(emotions[0]).lower(),
+                "predicted_mapped": max(
+                    mapped_distribution,
+                    key=mapped_distribution.get,
+                ),
+            }
+        )
+
+    if not frame_results:
+        reason = (
+            "multiple_faces"
+            if "multiple_faces" in rejected_reasons
+            else rejected_reasons[0]
+            if rejected_reasons
+            else "no_usable_face"
+        )
+        return {
+            "available": False,
+            "reason": reason,
+            "frames_received": len(encoded_frames),
+            "frames_used": 0,
+            "quality": 0.0,
+            "latency_ms": round((time.perf_counter() - started_at) * 1000, 2),
+        }
+
+    total_weight = sum(result["quality"] for result in frame_results)
+    raw_labels = list(frame_results[0]["raw_scores"])
+    raw_scores = _normalized(
+        {
+            label: sum(
+                result["raw_scores"].get(label, 0.0) * result["quality"]
+                for result in frame_results
+            )
+            / total_weight
+            for label in raw_labels
+        }
+    )
+    mapped_distribution = _normalized(
+        {
+            label: sum(
+                result["mapped_distribution"].get(label, 0.0)
+                * result["quality"]
+                for result in frame_results
+            )
+            / total_weight
+            for label in frame_results[0]["mapped_distribution"]
+        }
+    )
+    top_raw = max(raw_scores, key=raw_scores.get)
+    top_mapped = max(mapped_distribution, key=mapped_distribution.get)
+    stability = sum(
+        result["quality"]
+        for result in frame_results
+        if result["predicted_raw"] == top_raw
+    ) / total_weight
+    frame_quality = sum(
+        result["quality"] for result in frame_results
+    ) / len(frame_results)
+    quality = _clamp(frame_quality * (0.82 + stability * 0.18))
+
+    return {
+        "available": True,
+        "model_id": VISION_MODEL_ID,
+        "face_detector_id": FACE_DETECTOR_ID,
+        "device": "cpu",
+        "frames_received": len(encoded_frames),
+        "frames_used": len(frame_results),
+        "face_count": 1,
+        "quality": round(quality, 4),
+        "frame_quality": round(frame_quality, 4),
+        "stability": round(stability, 4),
+        "raw_scores": {
+            label: round(value, 6) for label, value in raw_scores.items()
+        },
+        "predicted_raw": top_raw,
+        "top_score": round(raw_scores[top_raw], 6),
+        "mapped_distribution": {
+            label: round(value, 6)
+            for label, value in mapped_distribution.items()
+        },
+        "predicted_mapped": top_mapped,
+        "top_label_cn": VISION_LABEL_NAMES_CN.get(top_raw, top_raw),
+        "rejected_frames": rejected_reasons,
+        "latency_ms": round((time.perf_counter() - started_at) * 1000, 2),
+        "loaded_seconds": bundle["loaded_seconds"],
+    }
+
+
 class ModelRequestHandler(BaseHTTPRequestHandler):
     server_version = "EmotionModelService/0.1"
 
@@ -788,6 +1173,17 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
                         "id": EMOTION2VEC_MODEL_ID,
                         "ready": _emotion2vec_bundle is not None,
                     },
+                    "vision_model": {
+                        "id": VISION_MODEL_ID,
+                        "enabled": VISION_ENABLED,
+                        "ready": _vision_bundle is not None,
+                        "weight_cached": VISION_MODEL_PATH.is_file(),
+                    },
+                    "face_detector": {
+                        "id": FACE_DETECTOR_ID,
+                        "ready": _vision_bundle is not None,
+                        "weight_cached": FACE_DETECTOR_PATH.is_file(),
+                    },
                 },
             )
             return
@@ -824,6 +1220,14 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, analyze_speech(audio))
                 return
 
+            if self.path == "/v1/vision":
+                payload = json.loads(self._read_body(MAX_VISION_REQUEST_BYTES))
+                frames = payload.get("frames")
+                if not isinstance(frames, list):
+                    raise ValueError("frames 必须是数组")
+                self._send_json(HTTPStatus.OK, analyze_vision(frames))
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
         except OverflowError as error:
             self._send_json(
@@ -854,6 +1258,8 @@ def main() -> None:
                 "finetuned_model": str(FINETUNED_MODEL_DIR),
                 "speech_model": SPEECH_MODEL_ID,
                 "speech_emotion_model": EMOTION2VEC_MODEL_ID,
+                "vision_model": VISION_MODEL_ID,
+                "vision_enabled": VISION_ENABLED,
                 "preload_text": os.environ.get("PRELOAD_TEXT") == "1",
                 "preload_speech": os.environ.get("PRELOAD_SPEECH") == "1",
             },
@@ -873,6 +1279,8 @@ def main() -> None:
             preload_targets.append(_load_speech_model)
         if os.environ.get("PRELOAD_SPEECH_EMOTION") == "1":
             preload_targets.append(_load_emotion2vec_model)
+        if os.environ.get("PRELOAD_VISION") == "1":
+            preload_targets.append(_load_vision_model)
         for target in preload_targets:
             try:
                 target()

@@ -24,12 +24,30 @@ const NEED_LABELS = {
   clarify: "适合温和追问",
 };
 
+const VISION_REASON_LABELS = {
+  vision_disabled: "视觉辅助已关闭",
+  vision_model_unavailable: "视觉模型不可用",
+  no_face: "未检测到人脸",
+  no_usable_face: "没有可用人脸",
+  multiple_faces: "画面中有多人",
+  face_too_small: "人脸过小",
+  poor_illumination: "光线不佳",
+  image_blurry: "画面模糊",
+  face_angle_too_large: "人脸角度过大",
+  low_face_quality: "画面质量不足",
+};
+
 const elements = {
   form: document.querySelector("#conversationForm"),
   input: document.querySelector("#textInput"),
   sendButton: document.querySelector("#sendButton"),
   micButton: document.querySelector("#micButton"),
   micLabel: document.querySelector("#micLabel"),
+  cameraButton: document.querySelector("#cameraButton"),
+  cameraLabel: document.querySelector("#cameraLabel"),
+  cameraPanel: document.querySelector("#cameraPanel"),
+  cameraPreview: document.querySelector("#cameraPreview"),
+  cameraStatus: document.querySelector("#cameraStatus"),
   messages: document.querySelector("#messages"),
   welcomeNote: document.querySelector("#welcomeNote"),
   connectionStatus: document.querySelector("#connectionStatus"),
@@ -50,6 +68,7 @@ const elements = {
   decisionStatus: document.querySelector("#decisionStatus"),
   textQualityBadge: document.querySelector("#textQualityBadge"),
   speechQualityBadge: document.querySelector("#speechQualityBadge"),
+  visionQualityBadge: document.querySelector("#visionQualityBadge"),
   valenceValue: document.querySelector("#valenceValue"),
   valenceMarker: document.querySelector("#valenceMarker"),
   valenceHint: document.querySelector("#valenceHint"),
@@ -82,6 +101,9 @@ let lastSpeechFeatures = null;
 let lastSpeechCapturedAt = 0;
 let lastTranscript = "";
 let lastSpeechAudio = null;
+let cameraActive = false;
+let cameraStream = null;
+let cameraCapabilityEnabled = true;
 let capabilityRefreshAttempts = 0;
 let capabilityRefreshTimer = null;
 
@@ -123,6 +145,7 @@ function setBusy(nextBusy) {
   elements.sendButton.textContent = nextBusy ? "分析中…" : "分析情绪";
   elements.input.disabled = nextBusy;
   elements.micButton.disabled = nextBusy;
+  elements.cameraButton.disabled = nextBusy || !cameraCapabilityEnabled;
 }
 
 function setConnection(text, isError = false) {
@@ -160,6 +183,122 @@ function blobToBase64(blob) {
   });
 }
 
+async function captureVisionFrame() {
+  const video = elements.cameraPreview;
+  if (
+    !cameraActive ||
+    !video.videoWidth ||
+    !video.videoHeight ||
+    video.readyState < 2
+  ) {
+    return null;
+  }
+
+  const width = Math.min(480, video.videoWidth);
+  const height = Math.round((video.videoHeight / video.videoWidth) * width);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d", { alpha: false });
+  context.drawImage(video, 0, 0, width, height);
+  const blob = await new Promise((resolve) =>
+    canvas.toBlob(resolve, "image/jpeg", 0.76),
+  );
+  return blob ? blobToBase64(blob) : null;
+}
+
+async function captureVisionFrames() {
+  const frames = [];
+  try {
+    for (let index = 0; index < 3; index += 1) {
+      const frame = await captureVisionFrame();
+      if (frame) frames.push(frame);
+      if (index < 2) {
+        await new Promise((resolve) => window.setTimeout(resolve, 120));
+      }
+    }
+  } catch {
+    elements.cameraStatus.textContent =
+      "画面抽取失败，本轮继续分析文本与语音。";
+    return frames;
+  }
+  elements.cameraStatus.textContent =
+    frames.length > 0
+      ? `本轮抽取 ${frames.length} 帧，仅在当前电脑分析。`
+      : "未能抽取画面，本轮只分析文本与语音。";
+  return frames;
+}
+
+function setCameraUnavailable(message) {
+  cameraCapabilityEnabled = false;
+  elements.cameraButton.disabled = true;
+  elements.cameraLabel.textContent = "表情不可用";
+  elements.cameraButton.title = message;
+}
+
+async function startCameraAssist() {
+  if (busy || cameraActive) return;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setCameraUnavailable("当前浏览器不支持摄像头输入");
+    return;
+  }
+
+  elements.cameraButton.disabled = true;
+  elements.cameraLabel.textContent = "准备中";
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: "user",
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 12, max: 15 },
+      },
+      audio: false,
+    });
+    cameraStream = stream;
+    cameraActive = true;
+    elements.cameraPreview.srcObject = stream;
+    await elements.cameraPreview.play().catch(() => {});
+    elements.cameraPanel.hidden = false;
+    elements.cameraButton.disabled = false;
+    elements.cameraButton.setAttribute("aria-pressed", "true");
+    elements.cameraLabel.textContent = "表情辅助中";
+    elements.cameraStatus.textContent =
+      "已开启。每轮只抽取 3 帧缩略画面，不保存视频。";
+    setConnection("面部表情辅助已开启 · 画面只在当前电脑处理");
+  } catch (error) {
+    if (cameraStream) {
+      for (const track of cameraStream.getTracks()) track.stop();
+    }
+    cameraActive = false;
+    cameraStream = null;
+    elements.cameraPanel.hidden = true;
+    elements.cameraButton.disabled = false;
+    elements.cameraButton.setAttribute("aria-pressed", "false");
+    elements.cameraLabel.textContent = "表情辅助";
+    setConnection(
+      error.name === "NotAllowedError"
+        ? "未获得摄像头权限，可继续使用文本与语音。"
+        : "摄像头不可用，可继续使用文本与语音。",
+      true,
+    );
+  }
+}
+
+function stopCameraAssist() {
+  if (cameraStream) {
+    for (const track of cameraStream.getTracks()) track.stop();
+  }
+  cameraStream = null;
+  cameraActive = false;
+  elements.cameraPreview.srcObject = null;
+  elements.cameraPanel.hidden = true;
+  elements.cameraButton.setAttribute("aria-pressed", "false");
+  elements.cameraLabel.textContent = "表情辅助";
+  elements.cameraButton.disabled = !cameraCapabilityEnabled;
+  setConnection("面部表情辅助已关闭");
+}
+
 async function submitText(text, { allowSpeech = true } = {}) {
   if (voiceActive) {
     stopVoiceCapture();
@@ -173,10 +312,11 @@ async function submitText(text, { allowSpeech = true } = {}) {
   appendMessage(normalized || "（仅分析语音声学特征）", "user");
   elements.input.value = "";
   setBusy(true);
+  const modeLabels = ["文本"];
+  if (speechFeatures) modeLabels.push("语音");
+  if (cameraActive) modeLabels.push("表情辅助");
   setConnection(
-    speechFeatures
-      ? "正在融合文本、声学特征与对话上下文…"
-      : "正在分析文本与对话上下文…",
+    `正在融合${modeLabels.join("、")}与对话上下文…`,
   );
 
   const transcriptFromVoice =
@@ -184,6 +324,9 @@ async function submitText(text, { allowSpeech = true } = {}) {
   const speechAudioBase64 = speechAudio
     ? await blobToBase64(speechAudio)
     : null;
+  const visionFramesBase64 = cameraActive
+    ? await captureVisionFrames()
+    : [];
 
   try {
     const response = await fetch("/api/v1/emotion/turns", {
@@ -196,6 +339,8 @@ async function submitText(text, { allowSpeech = true } = {}) {
         asr_confidence: transcriptFromVoice ? 0.78 : 0.98,
         speech_features: speechFeatures,
         speech_audio_base64: speechAudioBase64,
+        vision_frames_base64:
+          visionFramesBase64.length > 0 ? visionFramesBase64 : null,
       }),
     });
 
@@ -212,7 +357,12 @@ async function submitText(text, { allowSpeech = true } = {}) {
     );
     const hasSpeechResult =
       payload.speech_analysis?.available || payload.speech_model?.available;
-    const mode = hasSpeechResult ? "文本 + 语音" : "文本模式";
+    const hasVisionResult = payload.vision_analysis?.available;
+    const mode = [
+      "文本",
+      ...(hasSpeechResult ? ["语音"] : []),
+      ...(hasVisionResult ? ["表情辅助"] : []),
+    ].join(" + ");
     setConnection(`已返回 · ${payload.latency_ms} ms · ${mode}`);
   } catch (error) {
     appendMessage(error.message, "error");
@@ -231,15 +381,17 @@ function renderAnalysis(result) {
   const emotion = EMOTION_META[result.dominant_emotion.label] ?? EMOTION_META.neutral;
   const { dimensions, temporal } = result;
   const confidencePercent = Math.round(result.dominant_emotion.confidence * 100);
+  const hasSpeechResult =
+    result.speech_analysis?.available || result.speech_model?.available;
+  const hasVisionResult = result.vision_analysis?.available;
 
   elements.emptyState.hidden = true;
   elements.analysisPanel.hidden = false;
-  elements.analysisStatus.textContent =
-    result.speech_analysis?.available || result.speech_model?.available
-      ? "文本 + 语音"
-      : result.status === "partial"
-        ? "文本模式"
-        : "分析完成";
+  elements.analysisStatus.textContent = [
+    "文本",
+    ...(hasSpeechResult ? ["语音"] : []),
+    ...(hasVisionResult ? ["表情辅助"] : []),
+  ].join(" + ");
   elements.analysisStatus.classList.add("ready");
   document.documentElement.style.setProperty("--state-color", emotion.color);
 
@@ -279,6 +431,24 @@ function renderAnalysis(result) {
     "muted",
     result.quality.speech === null || result.quality.speech === undefined,
   );
+  if (!result.vision_analysis) {
+    elements.visionQualityBadge.textContent = "视觉未采集";
+    elements.visionQualityBadge.classList.add("muted");
+  } else if (result.vision_analysis.available) {
+    const appliedWeight = result.vision_analysis.applied_weight ?? 0;
+    elements.visionQualityBadge.textContent = `表情质量 ${Math.round(
+      result.quality.vision * 100,
+    )}% · 辅助 ${Math.round(appliedWeight * 100)}%`;
+    elements.visionQualityBadge.classList.remove("muted");
+  } else {
+    elements.visionQualityBadge.textContent =
+      `表情未采用：${
+        VISION_REASON_LABELS[result.vision_analysis.reason] ??
+        result.vision_analysis.reason ??
+        "不可用"
+      }`;
+    elements.visionQualityBadge.classList.add("muted");
+  }
 
   elements.valenceValue.textContent = formatSigned(dimensions.valence);
   elements.valenceHint.textContent =
@@ -322,6 +492,7 @@ function renderAnalysis(result) {
   renderEvidence([
     ...(result.evidence.text ?? []),
     ...(result.evidence.speech ?? []),
+    ...(result.evidence.vision ?? []),
   ]);
   renderTrend();
 
@@ -891,6 +1062,7 @@ async function startVoiceCapture() {
 async function resetSession() {
   if (busy) return;
   if (voiceActive) stopVoiceCapture();
+  if (cameraActive) stopCameraAssist();
   const oldSessionId = currentSessionId;
   currentSessionId = createSessionId();
   history.length = 0;
@@ -944,6 +1116,14 @@ elements.micButton.addEventListener("click", () => {
   }
 });
 
+elements.cameraButton.addEventListener("click", () => {
+  if (cameraActive) {
+    stopCameraAssist();
+  } else {
+    startCameraAssist();
+  }
+});
+
 elements.resetSession.addEventListener("click", resetSession);
 
 async function checkHealth() {
@@ -965,8 +1145,22 @@ async function checkHealth() {
     const speechReady = capabilities?.models?.speech_model?.ready;
     const speechEmotionReady =
       capabilities?.models?.speech_emotion_model?.ready;
+    const visionEnabled =
+      capabilities?.vision_extension?.enabled ??
+      capabilities?.models?.vision_model?.enabled;
+    const visionReady =
+      capabilities?.models?.vision_model?.ready &&
+      capabilities?.models?.face_detector?.ready;
+    if (visionEnabled === false) {
+      setCameraUnavailable("本地视觉辅助未启用");
+    } else {
+      cameraCapabilityEnabled = true;
+      elements.cameraButton.disabled = busy;
+    }
     if (textReady && speechReady && speechEmotionReady) {
-      elements.modelBadgeText.textContent = "本地三模型";
+      elements.modelBadgeText.textContent = visionReady
+        ? "本地三模型 + 视觉"
+        : "本地三模型";
     } else if (textReady && speechReady) {
       elements.modelBadgeText.textContent = "本地双模型";
     } else if (textReady) {
@@ -992,5 +1186,11 @@ setupSpeechRecognition();
 if (!recognition && !navigator.mediaDevices?.getUserMedia) {
   setVoiceUnavailable("当前浏览器不支持语音输入，可直接键入文本");
 }
+if (!navigator.mediaDevices?.getUserMedia) {
+  setCameraUnavailable("当前浏览器不支持摄像头输入");
+}
+window.addEventListener("pagehide", () => {
+  if (cameraActive) stopCameraAssist();
+});
 checkHealth();
 elements.input.focus();

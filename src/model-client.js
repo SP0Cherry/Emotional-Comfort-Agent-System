@@ -17,6 +17,7 @@ export function createLocalModelClient({
   baseUrl = process.env.MODEL_SERVICE_URL ?? DEFAULT_BASE_URL,
   textTimeoutMs = 6_000,
   speechTimeoutMs = 12_000,
+  visionTimeoutMs = 30_000,
 } = {}) {
   const normalizedBaseUrl = baseUrl.replace(/\/$/, "");
 
@@ -78,6 +79,20 @@ export function createLocalModelClient({
           body: audio,
         },
         speechTimeoutMs,
+      );
+    },
+
+    async analyzeVision(frames) {
+      return fetchJson(
+        `${normalizedBaseUrl}/v1/vision`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            frames: frames.map((frame) => frame.toString("base64")),
+          }),
+        },
+        visionTimeoutMs,
       );
     },
   };

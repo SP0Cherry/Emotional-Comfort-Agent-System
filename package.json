@@ -1,6 +1,6 @@
 {
   "name": "emotion-companion-demo",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "A dependency-free MVP for the emotion recognition module of a dialect companion robot.",
