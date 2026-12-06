@@ -27,6 +27,7 @@ test("serves health and the demo page", async (t) => {
   const page = await pageResponse.text();
   assert.equal(pageResponse.status, 200);
   assert.match(page, /心迹/);
+  assert.match(page, /本次会话摘要/);
   assert.match(pageResponse.headers.get("content-security-policy"), /default-src 'self'/);
 });
 
@@ -84,6 +85,18 @@ test("creates a session and tracks two turns", async (t) => {
   assert.equal(sessionState.turns, 2);
   assert.equal(sessionState.states.length, 2);
 
+  const summaryResponse = await fetch(
+    `${baseUrl}/api/v1/emotion/sessions/${session.session_id}/summary`,
+  );
+  const summary = await summaryResponse.json();
+  assert.equal(summaryResponse.status, 200);
+  assert.equal(summary.window_turns, 2);
+  assert.equal(summary.first_turn_id, 1);
+  assert.equal(summary.last_turn_id, 2);
+  assert.equal(summary.main_emotion.support >= 1, true);
+  assert.equal(typeof summary.average_dimensions.valence, "number");
+  assert.equal(summary.trend, second.temporal.trend);
+
   const deleteResponse = await fetch(
     `${baseUrl}/api/v1/emotion/sessions/${session.session_id}`,
     { method: "DELETE" },
@@ -94,6 +107,11 @@ test("creates a session and tracks two turns", async (t) => {
     `${baseUrl}/api/v1/emotion/sessions/${session.session_id}`,
   );
   assert.equal(missingResponse.status, 404);
+
+  const missingSummaryResponse = await fetch(
+    `${baseUrl}/api/v1/emotion/sessions/${session.session_id}/summary`,
+  );
+  assert.equal(missingSummaryResponse.status, 404);
 });
 
 test("returns clarify for low-information turns and confident for clear emotion", async (t) => {

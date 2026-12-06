@@ -10,7 +10,7 @@
     />
     <title>心迹 · 情感状态台</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css?v=0.7.0" />
+    <link rel="stylesheet" href="/styles.css?v=0.7.1" />
   </head>
   <body>
     <div class="ambient ambient-one" aria-hidden="true"></div>
@@ -260,6 +260,39 @@
               </div>
             </section>
 
+            <section
+              class="session-summary-section"
+              aria-labelledby="sessionSummaryTitle"
+            >
+              <div class="panel-title-row">
+                <div>
+                  <span class="panel-kicker">SESSION SUMMARY</span>
+                  <h3 id="sessionSummaryTitle">本次会话摘要</h3>
+                </div>
+                <span id="summaryWindowLabel" class="panel-note">最近五轮</span>
+              </div>
+              <div class="session-summary-grid">
+                <article>
+                  <span>主要情绪</span>
+                  <strong id="summaryMainEmotion">等待分析</strong>
+                  <small id="summaryMainSupport">尚未形成会话状态</small>
+                </article>
+                <article>
+                  <span>平均效价</span>
+                  <strong id="summaryValence">0.00</strong>
+                  <small id="summaryValenceHint">接近中性</small>
+                </article>
+                <article>
+                  <span>风险轮次</span>
+                  <strong id="summaryRiskEvents">0</strong>
+                  <small id="summaryRiskHint">暂未发现风险线索</small>
+                </article>
+              </div>
+              <p id="sessionSummaryText" class="session-summary-text">
+                继续对话后，这里会汇总最近几轮的主要情绪、变化和需要澄清的轮次。
+              </p>
+            </section>
+
             <section class="distribution-section" aria-labelledby="distributionTitle">
               <div class="panel-title-row">
                 <div>
@@ -299,6 +332,6 @@
       </footer>
     </div>
 
-    <script type="module" src="/app.js?v=0.6.0"></script>
+    <script type="module" src="/app.js?v=0.7.1"></script>
   </body>
 </html>

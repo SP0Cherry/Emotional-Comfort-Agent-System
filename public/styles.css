@@ -813,6 +813,7 @@ h3 {
 }
 
 .trend-section,
+.session-summary-section,
 .distribution-section,
 .signal-grid {
   margin-top: 20px;
@@ -867,6 +868,53 @@ h3 {
   gap: 10px;
   color: var(--faint);
   font-size: 9px;
+}
+
+.session-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  margin-top: 13px;
+}
+
+.session-summary-grid article {
+  min-width: 0;
+  padding: 10px;
+  border-top: 2px solid color-mix(in srgb, var(--state-color) 42%, var(--line));
+  background: color-mix(in srgb, var(--state-color) 4%, transparent);
+}
+
+.session-summary-grid span {
+  display: block;
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.session-summary-grid strong {
+  display: block;
+  margin: 3px 0 5px;
+  overflow: hidden;
+  color: var(--foreground);
+  font-size: 18px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-summary-grid small {
+  display: block;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-summary-text {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.55;
 }
 
 .panel-note {

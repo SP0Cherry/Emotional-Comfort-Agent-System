@@ -17,6 +17,7 @@
 | [长期需求与规划](docs/emotion-recognition-future-spec.md) | 文本、语音、视觉、方言和个人基线的后续设想 |
 | [组会答辩 PPT](outputs/情感识别模块_三周组会汇报_v3.pptx) | 10 页三周阶段汇报材料 |
 | [文本评测回归摘要](docs/text-eval-regression-2026-11-23.md) | 2026-11-23 文本默认链路复跑结果与验收范围 |
+| [会话级情绪摘要报告](docs/session-summary-report.md) | v0.7.1 摘要接口、聚合规则和演示场景 |
 | [两周论文精读计划](docs/two-week-paper-reading.md) | BRIGHTER / LLM 对话情感 / 情绪支持策略精读与笔记模板 |
 | [跨模块联调检查清单](docs/integration-checklist.md) | 策略消费顺序、情绪×策略对照与最小回归用例 |
 | [第三方依赖与数据说明](THIRD_PARTY_NOTICES.md) | 模型、数据许可证和使用注意 |
@@ -111,7 +112,8 @@ Qwen 和微调 RoBERTa 运行在 PyTorch MPS 上，SenseVoice、emotion2vec、Em
 - 陪伴需求线索与文本判断依据；
 - 独立风险检测：`none`、`watch`、`urgent`；
 - 最近五轮情绪趋势、稳定性和低效价持续时间；
-- 会话创建、查询和删除；
+- 会话级摘要：主要情绪、平均连续维度、风险轮次和澄清轮次；
+- 会话创建、查询、摘要和删除；
 - 浏览器语音转写入口；是否可用取决于浏览器和麦克风权限；
 - 响应式和深色模式界面。
 
@@ -123,7 +125,7 @@ npm test
 
 测试覆盖主要情绪、否定表达、低信息输入、风险检测、多轮趋势、API 生命周期和静态页面。
 
-当前共 35 项测试，包含微调模型支配策略、`decision_mode` 模糊样本澄清、emotion2vec 和表情辅助适配器、方言 fallback、语音激活度估计、音频与视觉接口。
+当前共 40 项测试，包含会话摘要、微调模型支配策略、`decision_mode` 模糊样本澄清、emotion2vec 和表情辅助适配器、方言 fallback、语音激活度估计、音频与视觉接口。
 
 普通话行为回归集：
 
@@ -202,6 +204,12 @@ curl -X POST http://127.0.0.1:4173/api/v1/emotion/turns \
     "text": "明天要答辩了，我一直睡不着，担心会搞砸。",
     "dialect": "mandarin"
   }'
+```
+
+同一会话产生多轮结果后，可读取最近五轮摘要：
+
+```bash
+curl http://127.0.0.1:4173/api/v1/emotion/sessions/sess-demo/summary
 ```
 
 语音特征是可选的。浏览器在本地提取声学摘要后，将其附加到同一接口：

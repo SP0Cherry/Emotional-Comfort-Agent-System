@@ -82,6 +82,14 @@ const elements = {
   trendLabel: document.querySelector("#trendLabel"),
   stabilityValue: document.querySelector("#stabilityValue"),
   durationValue: document.querySelector("#durationValue"),
+  summaryWindowLabel: document.querySelector("#summaryWindowLabel"),
+  summaryMainEmotion: document.querySelector("#summaryMainEmotion"),
+  summaryMainSupport: document.querySelector("#summaryMainSupport"),
+  summaryValence: document.querySelector("#summaryValence"),
+  summaryValenceHint: document.querySelector("#summaryValenceHint"),
+  summaryRiskEvents: document.querySelector("#summaryRiskEvents"),
+  summaryRiskHint: document.querySelector("#summaryRiskHint"),
+  sessionSummaryText: document.querySelector("#sessionSummaryText"),
   distributionList: document.querySelector("#distributionList"),
   needsList: document.querySelector("#needsList"),
   evidenceList: document.querySelector("#evidenceList"),
@@ -351,6 +359,7 @@ async function submitText(text, { allowSpeech = true } = {}) {
 
     history.push(payload);
     renderAnalysis(payload);
+    await refreshSessionSummary();
     appendMessage(
       `状态更新：${EMOTION_META[payload.dominant_emotion.label].label} · 第 ${payload.turn_id} 轮`,
       "system",
@@ -627,6 +636,67 @@ function renderTrend() {
   bottomLabel.setAttribute("y", "96");
   bottomLabel.textContent = "难受";
   svg.append(topLabel, bottomLabel);
+}
+
+async function refreshSessionSummary() {
+  try {
+    const response = await fetch(
+      `/api/v1/emotion/sessions/${encodeURIComponent(currentSessionId)}/summary`,
+      { cache: "no-store" },
+    );
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.error?.message ?? "会话摘要暂不可用");
+    }
+    renderSessionSummary(payload);
+  } catch {
+    elements.summaryWindowLabel.textContent = "摘要暂不可用";
+    elements.sessionSummaryText.textContent =
+      "本轮情绪已返回，但会话级摘要暂时无法读取。";
+  }
+}
+
+function renderSessionSummary(summary) {
+  const mainMeta =
+    EMOTION_META[summary.main_emotion.label] ?? EMOTION_META.neutral;
+  const valence = summary.average_dimensions.valence;
+  const riskLabels = {
+    none: "暂未发现风险线索",
+    watch: "最高风险等级为关注",
+    urgent: "最高风险等级为紧急",
+  };
+
+  elements.summaryWindowLabel.textContent = `最近 ${summary.window_turns} 轮`;
+  elements.summaryMainEmotion.textContent = mainMeta.label;
+  elements.summaryMainSupport.textContent =
+    `${summary.main_emotion.support}/${summary.window_turns} 轮` +
+    ` · 平均置信度 ${Math.round(summary.main_emotion.average_confidence * 100)}%`;
+  elements.summaryValence.textContent = formatSigned(valence);
+  elements.summaryValenceHint.textContent =
+    valence > 0.2
+      ? "整体偏积极"
+      : valence < -0.2
+        ? "整体偏难受"
+        : "整体接近中性";
+  elements.summaryRiskEvents.textContent = String(summary.risk_events);
+  elements.summaryRiskHint.textContent =
+    riskLabels[summary.highest_risk] ?? "风险状态未知";
+
+  const trendLabel =
+    TREND_LABELS[summary.trend] ?? summary.trend ?? "等待更多轮次";
+  const parts = [
+    `最近 ${summary.window_turns} 轮的整体趋势是“${trendLabel}”`,
+  ];
+  if (summary.negative_turns > 0) {
+    parts.push(`其中 ${summary.negative_turns} 轮效价为负`);
+  }
+  if (summary.clarification_turns > 0) {
+    parts.push(`${summary.clarification_turns} 轮建议进一步澄清`);
+  }
+  if (summary.tentative_turns > 0) {
+    parts.push(`${summary.tentative_turns} 轮使用了谨慎判断`);
+  }
+  elements.sessionSummaryText.textContent = `${parts.join("，")}。`;
 }
 
 function formatSigned(value) {

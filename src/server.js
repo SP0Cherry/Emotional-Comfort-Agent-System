@@ -17,6 +17,7 @@ import {
 } from "./emotion-engine.js";
 import { createLocalModelClient } from "./model-client.js";
 import { SessionStore } from "./session-store.js";
+import { summarizeSession } from "./session-summary.js";
 
 const SOURCE_DIR = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = resolve(SOURCE_DIR, "..", "public");
@@ -390,7 +391,7 @@ export function createEmotionServer({
         sendJson(response, 200, {
           status: "ok",
           module: "emotion-recognition-mandarin",
-          version: "0.7.0",
+          version: "0.7.1",
           active_sessions: sessionStore.size(),
         });
         return;
@@ -561,6 +562,19 @@ export function createEmotionServer({
 
         sessionStore.appendState(session.id, result);
         sendJson(response, 200, result);
+        return;
+      }
+
+      const sessionSummaryMatch = pathname.match(
+        /^\/api\/v1\/emotion\/sessions\/([A-Za-z0-9_-]{1,80})\/summary$/,
+      );
+      if (sessionSummaryMatch && request.method === "GET") {
+        const session = sessionStore.get(sessionSummaryMatch[1]);
+        if (!session) {
+          sendError(response, 404, "session_not_found", "会话不存在或已过期");
+          return;
+        }
+        sendJson(response, 200, summarizeSession(session));
         return;
       }
 

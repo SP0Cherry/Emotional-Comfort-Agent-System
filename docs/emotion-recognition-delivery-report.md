@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 交付版本 | 0.6.0 |
-| 交付日期 | 2026-11-09 |
+| 交付版本 | 0.7.1 |
+| 交付日期 | 2026-12-07 |
 | 模块 | 普通话情感识别 |
 | 默认入口 | `http://127.0.0.1:4173` |
 | 接口版本 | `schema_version=1.0` |
@@ -17,6 +17,7 @@
 - [接口与协作规约](emotion-recognition-spec.md)
 - [多人协作与跨模块集成契约](team-integration-contract.md)
 - [模型权重交接](model-handoff.md)
+- [会话级情绪摘要](session-summary-report.md)
 - [两周阶段报告](two-week-group-meeting-report.md)
 - [技术问答稿](group-meeting-technical-qa.md)
 - [组会答辩 PPT](../outputs/情感识别模块_三周组会汇报_v3.pptx)
@@ -29,6 +30,7 @@
 - Node HTTP API；
 - 文本、声学摘要和 WAV 输入；
 - 会话创建、查询和删除；
+- 最近五轮会话摘要：主要情绪、平均连续维度、风险和澄清轮次；
 - 最近五轮趋势；
 - 独立风险提示；
 - 模型状态与方言 fallback；
@@ -187,6 +189,7 @@ npm test
 - 方言 fallback；
 - 风险规则；
 - 多轮趋势；
+- 会话摘要聚合与接口生命周期；
 - 低信息输入。
 
 自动化测试只证明功能和接口行为，不证明真实场景准确率。

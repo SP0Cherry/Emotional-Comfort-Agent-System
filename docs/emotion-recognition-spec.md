@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本 | v1.0 |
+| 文档版本 | v1.1 |
 | 状态 | 当前实现契约 |
 | 适用范围 | 普通话文本、语音声学摘要、语音模型和可选表情辅助 |
 | 默认服务地址 | `http://127.0.0.1:4173` |
-| 更新时间 | 2026-11-26 |
+| 更新时间 | 2026-12-07 |
 
 > 本文档描述仓库中已经实现并经过测试的接口。文本、语音、视觉、方言和个人基线的长期设想见 [长期需求与规划](emotion-recognition-future-spec.md)，不得把其中未实现的能力当成当前能力。
 
@@ -100,6 +100,7 @@
 | `POST` | `/api/v1/emotion/sessions` | 创建会话 |
 | `POST` | `/api/v1/emotion/turns` | 提交一轮输入并返回情绪状态 |
 | `GET` | `/api/v1/emotion/sessions/{session_id}` | 查询会话内最近状态 |
+| `GET` | `/api/v1/emotion/sessions/{session_id}/summary` | 汇总最近五轮的会话状态 |
 | `DELETE` | `/api/v1/emotion/sessions/{session_id}` | 删除当前进程中的会话 |
 
 默认服务只监听 `127.0.0.1`。如果要跨模块联调，应由项目统一决定是增加同机反代、内部 RPC 还是受控的局域网网关，不得直接把开发服务暴露到公网。
@@ -331,7 +332,54 @@ GET /api/v1/emotion/sessions/{session_id}
 
 返回 `session_id`、`created_at`、`turns` 和最近状态数组。会话不存在或过期时返回 `404 session_not_found`。
 
-### 7.3 删除会话
+### 7.3 会话摘要
+
+```http
+GET /api/v1/emotion/sessions/{session_id}/summary
+```
+
+摘要固定使用最近五轮。没有新标注、训练或模型调用，只聚合已经返回的稳定状态字段。
+
+```json
+{
+  "schema_version": "1.0",
+  "session_id": "sess-demo-001",
+  "window_turns": 3,
+  "main_emotion": {
+    "label": "anxiety",
+    "support": 2,
+    "share": 0.667,
+    "average_confidence": 0.79
+  },
+  "average_dimensions": {
+    "valence": -0.42,
+    "arousal": 0.64,
+    "intensity": 0.61
+  },
+  "trend": "worsening",
+  "low_valence_duration_s": 42,
+  "negative_turns": 3,
+  "risk_events": 0,
+  "highest_risk": "none",
+  "clarification_turns": 1,
+  "tentative_turns": 1,
+  "first_turn_id": 1,
+  "last_turn_id": 3,
+  "updated_at": "2026-12-07T08:00:40.000Z"
+}
+```
+
+字段规则：
+
+1. `main_emotion` 按情绪出现轮数选择；轮数相同比较平均置信度，再相同则选择最近出现的情绪。
+2. `average_dimensions` 是窗口内有效轮次的算术平均。
+3. `trend`、`low_valence_duration_s` 来自最新一轮的 `temporal`。
+4. `negative_turns` 统计 `valence < -0.18` 的轮次。
+5. `risk_events` 统计 `risk.level != none` 的轮次，`highest_risk` 取窗口内最高等级。
+6. `clarification_turns` 和 `tentative_turns` 分别统计对应 `decision_mode`。
+7. 会话不存在或过期时返回 `404 session_not_found`。
+
+### 7.4 删除会话
 
 ```http
 DELETE /api/v1/emotion/sessions/{session_id}
@@ -416,3 +464,4 @@ DELETE /api/v1/emotion/sessions/{session_id}
 | 版本 | 日期 | 内容 |
 | --- | --- | --- |
 | v1.0 | 2026-11-09 | 按实际代码冻结当前 HTTP 端点、字段、错误和跨模块协作规则 |
+| v1.1 | 2026-12-07 | 增加最近五轮会话摘要接口和聚合字段 |
